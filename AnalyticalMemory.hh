@@ -54,7 +54,7 @@ class AnalyticalMemory : public AstraSim::AstraMemoryAPI, public AstraSim::Calla
       uint64_t tensor_size,
       AstraSim::WorkloadLayerHandlerData* wlhd);
   void call(AstraSim::EventType type, AstraSim::CallData* data);
-  uint64_t get_mem_runtime(uint64_t tensor_size);
+  uint64_t get_mem_runtime(uint64_t tensor_size, bool host_transfer);
   AstraSim::MemoryLocationType get_memory_location_type() const override { return mem_loc_type; }
 
  private:
@@ -62,6 +62,9 @@ class AnalyticalMemory : public AstraSim::AstraMemoryAPI, public AstraSim::Calla
   AstraSim::MemoryLocationType mem_loc_type; 
   uint64_t mem_latency; // memory access latency in nanosec
   uint64_t mem_bw; // memory bandwidth in GB/sec
+  uint64_t host_link_latency; // CPU-to-NPU interconnect latency in nanosec
+  uint64_t host_link_bw; // CPU-to-NPU interconnect bandwidth in GB/sec
+  bool serial_host_transfer;
   uint32_t num_devices; // number of devices for this memory level
   uint32_t pim_channels; // number of PIM channels for this memory level
   std::vector<bool> ongoing_transaction;

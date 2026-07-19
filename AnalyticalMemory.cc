@@ -4,6 +4,8 @@ the root directory of this source tree.
  *******************************************************************************/
 
 #include "extern/memory_backend/analytical/AnalyticalMemory.hh"
+#include <algorithm>
+#include <cmath>
 #include <json/json.hpp>
 #include <fstream>
 #include <iostream>
@@ -78,6 +80,27 @@ AnalyticalMemory::AnalyticalMemory(
     mem_bw = j["mem-bw"];
   }
 
+  host_link_latency = 0;
+  if (j.contains("host-link-latency")) {
+    host_link_latency = j["host-link-latency"];
+  }
+
+  host_link_bw = 0;
+  if (j.contains("host-link-bw")) {
+    host_link_bw = j["host-link-bw"];
+  }
+
+  serial_host_transfer = false;
+  if (j.contains("host-transfer-model")) {
+    string transfer_model = j["host-transfer-model"];
+    if (transfer_model == "serial") {
+      serial_host_transfer = true;
+    } else if (transfer_model != "pipelined") {
+      cerr << "Unsupported host transfer model: " << transfer_model << endl;
+      exit(1);
+    }
+  }
+
   num_devices = 1;
   if (j.contains("num-devices")) {
     num_devices = j["num-devices"];
@@ -142,7 +165,7 @@ void AnalyticalMemory::issue(
       PendingMemoryRequest pmr(tensor_size, wlhd);
       pim_pending_requests[queue_idx].push_back(pmr);
     } else {
-      uint64_t load_store_time = get_mem_runtime(tensor_size); // new tensors that need to be load/stored in pim
+      uint64_t load_store_time = get_mem_runtime(tensor_size, false); // new tensors that need to be load/stored in pim
       uint64_t runtime = wlhd->pim_runtime + load_store_time;
 
       Sys* sys = sys_map[sys_id];
@@ -166,7 +189,7 @@ void AnalyticalMemory::issue(
         PendingMemoryRequest pmr(tensor_size, wlhd);
         pending_requests[device_id].push_back(pmr);
       } else {
-        uint64_t runtime = get_mem_runtime(tensor_size);
+        uint64_t runtime = get_mem_runtime(tensor_size, wlhd->host_transfer);
 
         Sys* sys = sys_map[sys_id];
 
@@ -177,7 +200,7 @@ void AnalyticalMemory::issue(
         ongoing_transaction[device_id] = true;
       }
     } else if (mem_type == PER_NPU_MEMORY_EXPANSION) {
-      uint64_t runtime = get_mem_runtime(tensor_size);
+      uint64_t runtime = get_mem_runtime(tensor_size, wlhd->host_transfer);
       Sys* sys = sys_map[sys_id];
       sys->register_event(wlhd->workload, EventType::General, wlhd, runtime);
     } else if (mem_type == MEMORY_POOL) {
@@ -185,7 +208,7 @@ void AnalyticalMemory::issue(
         PendingMemoryRequest pmr(tensor_size, wlhd);
         pending_requests[device_id].push_back(pmr);
       } else {
-        uint64_t runtime = get_mem_runtime(tensor_size);
+        uint64_t runtime = get_mem_runtime(tensor_size, wlhd->host_transfer);
 
         Sys* sys = sys_map[sys_id];
 
@@ -211,7 +234,7 @@ void AnalyticalMemory::call(EventType type, CallData* data) {
     if (!pim_pending_requests[queue_idx].empty()) {
       PendingMemoryRequest pmr = pim_pending_requests[queue_idx].front();
       pim_pending_requests[queue_idx].pop_front();
-      uint64_t load_store_time = get_mem_runtime(pmr.tensor_size); // new tensors that need to be load/stored in pim
+      uint64_t load_store_time = get_mem_runtime(pmr.tensor_size, false); // new tensors that need to be load/stored in pim
       uint64_t runtime = pmr.wlhd->pim_runtime + load_store_time;
       Sys* sys = sys_map[pmr.wlhd->sys_id];
 
@@ -233,7 +256,8 @@ void AnalyticalMemory::call(EventType type, CallData* data) {
         PendingMemoryRequest pmr = pending_requests[device_id].front();
         pending_requests[device_id].pop_front();
 
-        uint64_t runtime = get_mem_runtime(pmr.tensor_size);
+        uint64_t runtime = get_mem_runtime(
+            pmr.tensor_size, pmr.wlhd->host_transfer);
 
         Sys* sys = sys_map[pmr.wlhd->sys_id];
 
@@ -251,7 +275,8 @@ void AnalyticalMemory::call(EventType type, CallData* data) {
         PendingMemoryRequest pmr = pending_requests[device_id].front();
         pending_requests[device_id].pop_front();
 
-        uint64_t runtime = get_mem_runtime(pmr.tensor_size);
+        uint64_t runtime = get_mem_runtime(
+            pmr.tensor_size, pmr.wlhd->host_transfer);
 
         Sys* sys = sys_map[pmr.wlhd->sys_id];
 
@@ -268,8 +293,26 @@ void AnalyticalMemory::call(EventType type, CallData* data) {
   }
 }
 
-uint64_t AnalyticalMemory::get_mem_runtime(uint64_t tensor_size) {
-  uint64_t runtime = mem_latency
-      + static_cast<uint64_t>((static_cast<double>(tensor_size) / mem_bw));
+uint64_t AnalyticalMemory::get_mem_runtime(
+    uint64_t tensor_size,
+    bool host_transfer) {
+  const auto transfer_time = [](uint64_t size, uint64_t bandwidth) {
+    return static_cast<uint64_t>(
+        std::ceil(static_cast<double>(size) / bandwidth));
+  };
+
+  if (!host_transfer || host_link_bw == 0) {
+    // Preserve the existing remote-memory timing for non-migration nodes.
+    return mem_latency + static_cast<uint64_t>(
+        static_cast<double>(tensor_size) / mem_bw);
+  }
+
+  uint64_t runtime = mem_latency + host_link_latency;
+  if (serial_host_transfer) {
+    runtime += transfer_time(tensor_size, mem_bw);
+    runtime += transfer_time(tensor_size, host_link_bw);
+  } else {
+    runtime += transfer_time(tensor_size, std::min(mem_bw, host_link_bw));
+  }
   return runtime;
 }
